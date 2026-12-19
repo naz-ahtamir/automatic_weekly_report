@@ -17,23 +17,24 @@ import argparse
 import io
 import re
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import requests
-from openpyxl import Workbook
-from openpyxl.chart import BarChart, Reference
-from openpyxl.drawing.image import Image as XLImage
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
+from requests.adapters import HTTPAdapter
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "cache"
 PHOTO_CACHE = CACHE / "photos"
+TEMPLATE = BASE / "HSE周报 2026年10月16日22日 (Weekly Report HSE, 16-22 October 2026).xlsx"
 
 INSPECTION_ID = "1vJVOkzRPLIuAWntBHyTFFR4b_95qUggZqVzUYA85R5I"
 INSPECTION_GID = "0"
@@ -131,34 +132,89 @@ def cache_key(url):
     return "u_" + re.sub(r"\W", "", url)[-60:]
 
 
+_THREAD_LOCAL = threading.local()
+_PERMANENT_HTTP = {400, 401, 403, 404, 410}
+
+
+def _http_session():
+    """Return a thread-local requests.Session with connection pooling."""
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
 def get_photo(urls):
     """Ambil SATU foto: URL pertama yang berhasil. Return bytes JPEG terkompres / None."""
-    PHOTO_CACHE.mkdir(parents=True, exist_ok=True)
+    if not urls:
+        return None
     for url in urls:
         out = PHOTO_CACHE / (cache_key(url) + ".jpg")
         if out.exists() and out.stat().st_size > 0:
             return out.read_bytes()
+        sess = _http_session()
         for cand in candidate_urls(url):
-            for _ in range(3):
+            for attempt in range(2):
                 try:
-                    r = requests.get(cand, timeout=(20, 90))
+                    r = sess.get(cand, timeout=(10, 30))
+                    if r.status_code in _PERMANENT_HTTP:
+                        break
                     if r.status_code != 200:
+                        if attempt == 0:
+                            time.sleep(0.5)
                         continue
+                    ctype = r.headers.get("Content-Type", "").lower()
+                    if "text/html" in ctype:
+                        break
                     img = Image.open(io.BytesIO(r.content))
                     img = img.convert("RGB")
                     img.thumbnail((700, 700))
                     buf = io.BytesIO()
                     img.save(buf, "JPEG", quality=80)
-                    out.write_bytes(buf.getvalue())
-                    return buf.getvalue()
+                    data = buf.getvalue()
+                    out.write_bytes(data)
+                    return data
+                except UnidentifiedImageError:
+                    break
                 except Exception:  # noqa: BLE001
-                    time.sleep(1)
+                    if attempt == 0:
+                        time.sleep(0.5)
     return None
 
 
-def fetch_photos(url_lists):
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        return list(ex.map(get_photo, url_lists))
+def fetch_photos(url_lists, max_workers=24):
+    """Unduh daftar slot foto secara paralel dengan deduplikasi dan log progres."""
+    PHOTO_CACHE.mkdir(parents=True, exist_ok=True)
+    total = len(url_lists)
+    if total == 0:
+        return []
+
+    unique_keys = {}
+    results = [None] * total
+    for idx, urls in enumerate(url_lists):
+        key = tuple(urls)
+        if not key:
+            continue
+        unique_keys.setdefault(key, []).append(idx)
+
+    total_unique = len(unique_keys)
+    done = 0
+    step = max(1, min(100, total_unique // 10 or 1))
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        fut_map = {ex.submit(get_photo, list(key)): key for key in unique_keys}
+        for fut in as_completed(fut_map):
+            key = fut_map[fut]
+            data = fut.result()
+            for idx in unique_keys[key]:
+                results[idx] = data
+            done += 1
+            if done % step == 0 or done == total_unique:
+                print(f"  [foto] {done}/{total_unique}", flush=True)
+    return results
 
 
 # -------------------------------------------------------------- data logika ---
@@ -293,212 +349,370 @@ def prepare_training(df, start, end):
 
 # ------------------------------------------------------------------ excel ---
 
-ARIAL = Font(name="Arial", size=12)
-ARIAL_B = Font(name="Arial", size=12, bold=True)
-THIN = Side(style="thin")
-BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
-HEAD_FILL = PatternFill("solid", fgColor="D9E1F2")
+NS_SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+NS_CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+NS_ETC = "http://www.wps.cn/officeDocument/2017/etCustomData"
+NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 
-INSP_HEAD = ["NO\n数字", "TANGGAL\n日期", "CONTRACTOR UNIT\n承包商单位", "HAZARD IMAGE\n隐患图片",
-             "HAZARD DESCRIPTION\n隐患描述", "HAZARD TYPE\n隐患类型", "HAZARD LEVEL\n隐患级别",
-             "CONTRACTOR PIC\n应急部安全员", "SAFETY OFFICER\n承包商负责人",
-             "RECTIFICATION DEADLINE\n整改改期", "RECTIFICATION IMAGE\n整改图片",
-             "RECTIFICATION STATUS\n整改情况", "REMARK\n备注"]
-INSP_WIDTH = [7, 15, 28, 46, 46, 24, 34, 30, 34, 26, 46, 22, 22]
-
-TRAIN_HEAD = ["车间/部门\nBengkel/\nDepartemen", "序号\nNo.", "培训主题\nTema Pelatihan",
-              "培训内容\nKonten Pelatihan", "培训日期\nTanggal Pelatihan", "培训时间\nWaktu Pelatihan",
-              "培训对象\nObjek Pelatihan", "培训人数\nPartisipan Pelatihan", None,
-              "培训时长\n（小时/h）\nDurasi Pelatihan (jam)",
-              "培训存在的问题及解决措施 \nMasalah pelatihan dan solusinya",
-              "培训照片\nDokumentasi Pelatihan", "备注\nCatatan (Foto Absensi)", "NAMA PERSONIL HSE"]
-TRAIN_WIDTH = [22, 8, 40, 60, 16, 20, 36, 11, 11, 18, 40, 46, 46, 30]
-
-IMG_W, IMG_H = 300, 185          # px, foto inspeksi
-TIMG_W, TIMG_H = 300, 210        # px, foto pelatihan
+_CTRL_RX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
-def style_cell(c, head=False, fmt=None):
-    c.font = ARIAL_B if head else ARIAL
-    c.alignment = CENTER
-    c.border = BORDER
-    if head:
-        c.fill = HEAD_FILL
-    if fmt:
-        c.number_format = fmt
+def _clean_xml_text(s):
+    return _CTRL_RX.sub("", s)
 
 
-def place_image(ws, data, cell, max_w, max_h, keep):
-    if not data:
-        ws[cell] = "(foto tidak tersedia)"
-        return
-    img = XLImage(io.BytesIO(data))
-    ratio = min(max_w / img.width, max_h / img.height, 1.0)
-    img.width, img.height = int(img.width * ratio), int(img.height * ratio)
-    img.anchor = cell
-    ws.add_image(img)
-    keep.append(img)
+def _excel_serial(dt):
+    d = dt.date() if isinstance(dt, datetime) else dt
+    return (d - date(1899, 12, 30)).days
 
 
-def build_inspection_sheet(wb, name, rows, photos, keep):
-    ws = wb.create_sheet(name)
-    ws.row_dimensions[1].height = 45
-    for i, (h, w) in enumerate(zip(INSP_HEAD, INSP_WIDTH), 1):
-        style_cell(ws.cell(1, i, h), head=True)
-        ws.column_dimensions[get_column_letter(i)].width = w
-    for n, (r, (pb, pa)) in enumerate(zip(rows, photos), 1):
-        ri = n + 1
-        ws.row_dimensions[ri].height = 144
-        dl = r["deadline"]
-        vals = [n, r["date"], r["unit"], None, r["desc"], r["htype"], r["level"], r["pic"],
-                r["so"], dl.to_pydatetime() if pd.notna(dl) else None, None, r["status"],
-                r["remark"] or None]
-        for ci, v in enumerate(vals, 1):
-            c = ws.cell(ri, ci, v)
-            style_cell(c, fmt="yyyy-mm-dd" if ci in (2, 10) else None)
-        place_image(ws, pb, f"D{ri}", IMG_W, IMG_H, keep)
-        place_image(ws, pa, f"K{ri}", IMG_W, IMG_H, keep)
-    ws.freeze_panes = "A2"
-    return ws
+def _make_cell(ref, style_id, val, cell_images, is_photo=False):
+    attrs = {"r": ref}
+    if style_id:
+        attrs["s"] = style_id
+
+    if is_photo:
+        if val:
+            img_id = "ID_" + uuid.uuid4().hex.upper()
+            attrs["t"] = "str"
+            c = ET.Element(f"{{{NS_SS}}}c", attrs)
+            f = ET.SubElement(c, f"{{{NS_SS}}}f")
+            f.text = f'_xlfn.DISPIMG("{img_id}",1)'
+            v = ET.SubElement(c, f"{{{NS_SS}}}v")
+            v.text = f'=DISPIMG("{img_id}",1)'
+            cell_images.append((img_id, val))
+            return c
+        attrs["t"] = "inlineStr"
+        c = ET.Element(f"{{{NS_SS}}}c", attrs)
+        is_el = ET.SubElement(c, f"{{{NS_SS}}}is")
+        t_el = ET.SubElement(is_el, f"{{{NS_SS}}}t")
+        t_el.text = "(foto tidak tersedia)"
+        return c
+
+    if val is None or val == "":
+        return ET.Element(f"{{{NS_SS}}}c", attrs)
+
+    if isinstance(val, (datetime, date)):
+        c = ET.Element(f"{{{NS_SS}}}c", attrs)
+        v = ET.SubElement(c, f"{{{NS_SS}}}v")
+        v.text = str(_excel_serial(val))
+        return c
+
+    if isinstance(val, (int, float)):
+        c = ET.Element(f"{{{NS_SS}}}c", attrs)
+        v = ET.SubElement(c, f"{{{NS_SS}}}v")
+        v.text = str(val)
+        return c
+
+    attrs["t"] = "inlineStr"
+    c = ET.Element(f"{{{NS_SS}}}c", attrs)
+    is_el = ET.SubElement(c, f"{{{NS_SS}}}is")
+    t_el = ET.SubElement(is_el, f"{{{NS_SS}}}t")
+    txt = _clean_xml_text(str(val))
+    if txt.startswith(" ") or txt.endswith(" ") or "\n" in txt:
+        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t_el.text = txt
+    return c
 
 
-def build_training_sheet(wb, name, rows, photos, keep):
-    ws = wb.create_sheet(name)
-    ws.row_dimensions[1].height = 48
-    ws.row_dimensions[2].height = 30
-    for i, (h, w) in enumerate(zip(TRAIN_HEAD, TRAIN_WIDTH), 1):
-        style_cell(ws.cell(1, i, h), head=True)
-        ws.column_dimensions[get_column_letter(i)].width = w
-    style_cell(ws.cell(2, 8, "中国籍\nTKA"), head=True)
-    style_cell(ws.cell(2, 9, "印尼籍\nTKI"), head=True)
-    for i in range(1, 15):
-        if i not in (8, 9):
-            style_cell(ws.cell(2, i), head=True)
-    ws.merge_cells("H1:I1")
-    for i in range(1, 15):
-        if i not in (8, 9):
-            ws.merge_cells(start_row=1, start_column=i, end_row=2, end_column=i)
-    for n, (r, (pf, pa)) in enumerate(zip(rows, photos), 1):
-        ri = n + 3
-        ws.row_dimensions[ri].height = min(409, max(170, 15 * (r["konten"].count("\n") + 2)))
-        vals = [r["dept"], n, r["tema"], r["konten"], r["date"], r["jam"], r["obj"],
-                r["tka"], r["tki"], r["dur"], r["prob"] or None, None, None, r["hse"]]
-        for ci, v in enumerate(vals, 1):
-            c = ws.cell(ri, ci, v)
-            style_cell(c, fmt="yyyy-mm-dd" if ci == 5 else None)
-        ws.cell(ri, 4).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        place_image(ws, pf, f"L{ri}", TIMG_W, TIMG_H, keep)
-        place_image(ws, pa, f"M{ri}", TIMG_W, TIMG_H, keep)
-    return ws
+def _register_ss_ns():
+    ET.register_namespace("", NS_SS)
+    ET.register_namespace("r", NS_R)
+    ET.register_namespace("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006")
+    ET.register_namespace("x14ac", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac")
+    ET.register_namespace("xr", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision")
+    ET.register_namespace("xr2", "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2")
+    ET.register_namespace("xr3", "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3")
 
 
-def build_summary(wb, hazard, s6, train):
-    ws = wb.active
-    ws.title = "Summary"
-    ws["B2"] = "SUMMARY WEEKLY REPORT"
-    ws["B2"].font = Font(name="Arial", size=16, bold=True)
+def _replace_sheet_rows(xml_bytes, header_max_row, template_row_num, col_letters,
+                        rows_data, photo_cols, row_heights, cell_images):
+    _register_ss_ns()
+    root = ET.fromstring(xml_bytes)
+    sheet_data = root.find(f"{{{NS_SS}}}sheetData")
 
-    # --- tabel temuan
-    heads = ["Jenis 类型", "", "Area 区域", "Jumlah Temuan \n问题数量",
-             "Jumlah Perbaikan\n整改数量", "Tingkat Perbaikan\n整改率"]
-    for i, h in enumerate(heads):
-        style_cell(ws.cell(7, 2 + i, h), head=True)
-    ws.merge_cells("B7:C7")
-    combos = [("Bahaya Tersembunyi 隐患", "青美邦 QMB", hazard, "QMB"),
-              ("Bahaya Tersembunyi 隐患", "承包商 Kontraktor", hazard, "KONTRAKTOR"),
-              ("Pelanggaran 6S  6S违规", "青美邦 QMB", s6, "QMB"),
-              ("Pelanggaran 6S  6S违规", "承包商 Kontraktor", s6, "KONTRAKTOR")]
-    for i, (jenis, area, rows, key) in enumerate(combos):
-        r = 8 + i
-        sel = [x for x in rows if x["area"] == key]
-        ws.cell(r, 2, i // 2 + 1 if i % 2 == 0 else None)
-        ws.cell(r, 3, jenis if i % 2 == 0 else None)
-        ws.cell(r, 4, area)
-        ws.cell(r, 5, len(sel))
-        ws.cell(r, 6, sum(1 for x in sel if x["status"] == "CLSD"))
-        ws.cell(r, 7, f"=IF($E$12=0,0,F{r}/$E$12)").number_format = "0.0%"
-        for c in range(2, 8):
-            style_cell(ws.cell(r, c), fmt=ws.cell(r, c).number_format)
-    ws.merge_cells("B8:B9"); ws.merge_cells("C8:C9")
-    ws.merge_cells("B10:B11"); ws.merge_cells("C10:C11")
-    ws.cell(10, 2, 2)
-    ws["D12"] = "Total"
-    ws["E12"] = "=SUM(E8:E11)"
-    ws["F12"] = "=SUM(F8:F11)"
-    ws["G12"] = "=IF(E12=0,0,F12/E12)"
-    ws["G12"].number_format = "0.0%"
-    for c in range(2, 8):
-        style_cell(ws.cell(12, c), head=(c in (4, 5, 6, 7)),
-                   fmt="0.0%" if c == 7 else None)
-    ws["E19"] = "Keterangan: Tingkat Perbaikan = Jumlah Perbaikan (status CLSD) / Total Temuan"
-    ws["E19"].font = Font(name="Arial", size=10, italic=True)
+    col_styles = {}
+    tmpl_row_attrib = {}
+    keep_rows = []
+    for row in list(sheet_data):
+        rnum = int(row.attrib.get("r", "0"))
+        if rnum == template_row_num:
+            tmpl_row_attrib = {k: v for k, v in row.attrib.items() if k != "r"}
+            for c in row.findall(f"{{{NS_SS}}}c"):
+                col = re.match(r"([A-Z]+)", c.attrib.get("r", "")).group(1)
+                if "s" in c.attrib:
+                    col_styles[col] = c.attrib["s"]
+        if rnum <= header_max_row:
+            keep_rows.append(row)
+        sheet_data.remove(row)
 
-    # --- tabel pelatihan
-    for i, h in enumerate(["Program Pelatihan\n培训项目", "", "Sasaran Pelatihan\n培训对象",
-                           "场次\n Jumlah Sesi", "人数\n Partisipan"]):
-        style_cell(ws.cell(6, 11 + i - 1, h) if False else ws.cell(6, 10 + i, h), head=True)
-    ws.merge_cells("J6:K6")
+    for row in keep_rows:
+        sheet_data.append(row)
 
-    def stat(rows, pred):
-        sel = [x for x in rows if pred(x)]
-        return len(sel), sum(x["tka"] + x["tki"] for x in sel)
+    start_row = header_max_row + 1
+    for idx, (vals, ht) in enumerate(zip(rows_data, row_heights)):
+        rnum = start_row + idx
+        r_attrib = dict(tmpl_row_attrib)
+        r_attrib["r"] = str(rnum)
+        if ht is not None:
+            r_attrib["ht"] = str(ht)
+            r_attrib["customHeight"] = "1"
+        row_el = ET.Element(f"{{{NS_SS}}}row", r_attrib)
+        for col, val in zip(col_letters, vals):
+            row_el.append(_make_cell(
+                f"{col}{rnum}",
+                col_styles.get(col),
+                val,
+                cell_images,
+                is_photo=(col in photo_cols),
+            ))
+        sheet_data.append(row_el)
 
-    tr = [
-        ("Induksi Karyawan baru\n新员工培训", "青美邦 QMB",
-         stat(train["Induksi"], lambda x: x["side"] == "QMB")),
-        ("Induksi Karyawan baru\n新员工培训", "承包商 Kontraktor",
-         stat(train["Induksi"], lambda x: x["side"] == "Kontraktor")),
-        ("Safety Talk\n现场培训", "施工培训 Konstruksi",
-         stat(train["SafetyTalk"], lambda x: x["prod"] == "Konstruksi")),
-        ("Safety Talk\n现场培训", "生产培训 Produksi",
-         stat(train["SafetyTalk"], lambda x: x["prod"] == "Produksi")),
-        ("Pelatihan Khusus (In-house)\n专项培训", "青美邦 QMB",
-         stat(train["Pelatihan"], lambda x: x["side"] == "QMB")),
-        ("Pelatihan Khusus (In-house)\n专项培训", "承包商 Kontraktor",
-         stat(train["Pelatihan"], lambda x: x["side"] == "Kontraktor")),
-        ("Emergency Drill\n应急演练", "青美邦 QMB", stat(train["Drill"], lambda x: True)),
-    ]
-    for i, (prog, sasaran, (sesi, org)) in enumerate(tr):
-        r = 7 + i
-        ws.cell(r, 10, prog if i % 2 == 0 or i == 6 else None)
-        ws.cell(r, 12, sasaran)
-        ws.cell(r, 13, sesi)
-        ws.cell(r, 14, org)
-        for c in range(10, 15):
-            style_cell(ws.cell(r, c))
-    for a, b in [(7, 8), (9, 10), (11, 12)]:
-        ws.merge_cells(start_row=a, start_column=10, end_row=b, end_column=11)
-    ws.merge_cells("J13:K13")
-    ws["L14"] = "Total"
-    ws["M14"] = "=SUM(M7:M13)"
-    ws["N14"] = "=SUM(N7:N13)"
-    for c in range(12, 15):
-        style_cell(ws.cell(14, c), head=True)
+    last_row = max(header_max_row, start_row + len(rows_data) - 1)
+    dim = root.find(f"{{{NS_SS}}}dimension")
+    if dim is not None:
+        dim.set("ref", f"A1:{col_letters[-1]}{last_row}")
 
-    for letter, w in {"A": 3, "B": 8, "C": 26, "D": 24, "E": 16, "F": 16, "G": 16, "H": 4,
-                      "I": 4, "J": 22, "K": 10, "L": 24, "M": 14, "N": 14}.items():
-        ws.column_dimensions[letter].width = w
-    for r in range(6, 15):
-        ws.row_dimensions[r].height = 36
-
-    # --- grafik
-    ch1 = BarChart()
-    ch1.title = "Temuan & Perbaikan"
-    ch1.add_data(Reference(ws, min_col=5, max_col=6, min_row=7, max_row=11), titles_from_data=True)
-    ch1.set_categories(Reference(ws, min_col=4, min_row=8, max_row=11))
-    ch1.height, ch1.width = 8, 15
-    ws.add_chart(ch1, "B21")
-    ch2 = BarChart()
-    ch2.title = "Pelatihan: Sesi & Peserta"
-    ch2.add_data(Reference(ws, min_col=13, max_col=14, min_row=6, max_row=13), titles_from_data=True)
-    ch2.set_categories(Reference(ws, min_col=12, min_row=7, max_row=13))
-    ch2.height, ch2.width = 8, 16
-    ws.add_chart(ch2, "J21")
-    return ws
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def build(start, end, use_cache, outdir):
+def _update_summary_xml(xml_bytes, summary_vals):
+    _register_ss_ns()
+    root = ET.fromstring(xml_bytes)
+    for c in root.iter(f"{{{NS_SS}}}c"):
+        ref = c.attrib.get("r")
+        if ref in summary_vals:
+            f_el = c.find(f"{{{NS_SS}}}f")
+            if f_el is not None:
+                c.remove(f_el)
+            if "t" in c.attrib:
+                del c.attrib["t"]
+            v_el = c.find(f"{{{NS_SS}}}v")
+            if v_el is None:
+                v_el = ET.SubElement(c, f"{{{NS_SS}}}v")
+            v_el.text = str(summary_vals[ref])
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _update_chart_xml(xml_bytes, series_values):
+    ET.register_namespace("c", NS_CHART)
+    ET.register_namespace("a", NS_A)
+    ET.register_namespace("r", NS_R)
+    root = ET.fromstring(xml_bytes)
+    sers = list(root.iter(f"{{{NS_CHART}}}ser"))
+    for ser, vals in zip(sers, series_values):
+        val_el = ser.find(f"{{{NS_CHART}}}val")
+        if val_el is None:
+            continue
+        cache = val_el.find(f".//{{{NS_CHART}}}numCache")
+        if cache is None:
+            continue
+        for pt in list(cache.findall(f"{{{NS_CHART}}}pt")):
+            cache.remove(pt)
+        pc = cache.find(f"{{{NS_CHART}}}ptCount")
+        if pc is None:
+            pc = ET.SubElement(cache, f"{{{NS_CHART}}}ptCount")
+        pc.set("val", str(len(vals)))
+        for idx, v in enumerate(vals):
+            pt = ET.SubElement(cache, f"{{{NS_CHART}}}pt", {"idx": str(idx)})
+            v_el = ET.SubElement(pt, f"{{{NS_CHART}}}v")
+            v_el.text = str(v)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _build_cellimages_xml(cell_images):
+    ET.register_namespace("xdr", NS_XDR)
+    ET.register_namespace("r", NS_R)
+    ET.register_namespace("a", NS_A)
+    ET.register_namespace("etc", NS_ETC)
+    ET.register_namespace("", NS_REL)
+
+    ci_root = ET.Element(f"{{{NS_ETC}}}cellImages")
+    ci_rels = ET.Element(f"{{{NS_REL}}}Relationships")
+
+    for idx, (img_id, _data) in enumerate(cell_images, 1):
+        rid = f"rId{idx}"
+        ET.SubElement(ci_rels, f"{{{NS_REL}}}Relationship", {
+            "Id": rid,
+            "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+            "Target": f"media/cellimg_{idx}.jpeg",
+        })
+        ci = ET.SubElement(ci_root, f"{{{NS_ETC}}}cellImage")
+        pic = ET.SubElement(ci, f"{{{NS_XDR}}}pic")
+        nv = ET.SubElement(pic, f"{{{NS_XDR}}}nvPicPr")
+        ET.SubElement(nv, f"{{{NS_XDR}}}cNvPr", {"id": str(idx), "name": img_id})
+        cnv = ET.SubElement(nv, f"{{{NS_XDR}}}cNvPicPr")
+        ET.SubElement(cnv, f"{{{NS_A}}}picLocks", {"noChangeAspect": "1"})
+        bf = ET.SubElement(pic, f"{{{NS_XDR}}}blipFill")
+        ET.SubElement(bf, f"{{{NS_A}}}blip", {f"{{{NS_R}}}embed": rid})
+        st = ET.SubElement(bf, f"{{{NS_A}}}stretch")
+        ET.SubElement(st, f"{{{NS_A}}}fillRect")
+        sp = ET.SubElement(pic, f"{{{NS_XDR}}}spPr")
+        xf = ET.SubElement(sp, f"{{{NS_A}}}xfrm")
+        ET.SubElement(xf, f"{{{NS_A}}}off", {"x": "0", "y": "0"})
+        ET.SubElement(xf, f"{{{NS_A}}}ext", {"cx": "2857500", "cy": "1905000"})
+        pg = ET.SubElement(sp, f"{{{NS_A}}}prstGeom", {"prst": "rect"})
+        ET.SubElement(pg, f"{{{NS_A}}}avLst")
+        ET.SubElement(sp, f"{{{NS_A}}}noFill")
+        ln = ET.SubElement(sp, f"{{{NS_A}}}ln")
+        ET.SubElement(ln, f"{{{NS_A}}}noFill")
+
+    return (
+        ET.tostring(ci_root, encoding="utf-8", xml_declaration=True),
+        ET.tostring(ci_rels, encoding="utf-8", xml_declaration=True),
+    )
+
+
+def fill_template(template_path, out_path, hazard, s6, train, p_h, p_6, p_t):
+    """Salin template asli dan perbarui hanya isi data, Summary, grafik, dan foto DISPIMG."""
+    if not template_path.exists():
+        raise FileNotFoundError(f"Template tidak ditemukan: {template_path}")
+
+    with zipfile.ZipFile(template_path, "r") as zin:
+        wb_xml = ET.fromstring(zin.read("xl/workbook.xml"))
+        wb_rels = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+        rmap = {el.attrib["Id"]: el.attrib["Target"] for el in wb_rels}
+        sheet_paths = {}
+        for s in wb_xml.iter(f"{{{NS_SS}}}sheet"):
+            rid = s.attrib[f"{{{NS_R}}}id"]
+            target = rmap[rid].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            sheet_paths[s.attrib["name"]] = target
+
+        drawing_media = set()
+        for name in zin.namelist():
+            if name.startswith("xl/drawings/_rels/") and name.endswith(".rels"):
+                drels = ET.fromstring(zin.read(name))
+                for rel in drels:
+                    tgt = rel.attrib.get("Target", "")
+                    if "media/" in tgt:
+                        drawing_media.add("xl/media/" + tgt.split("media/")[-1])
+
+        old_ci_media = set()
+        if "xl/_rels/cellimages.xml.rels" in zin.namelist():
+            crels = ET.fromstring(zin.read("xl/_rels/cellimages.xml.rels"))
+            for rel in crels:
+                tgt = rel.attrib.get("Target", "")
+                if "media/" in tgt:
+                    mpath = "xl/media/" + tgt.split("media/")[-1]
+                    if mpath not in drawing_media:
+                        old_ci_media.add(mpath)
+
+        # Hitung nilai Summary
+        combos = [(hazard, "QMB"), (hazard, "KONTRAKTOR"), (s6, "QMB"), (s6, "KONTRAKTOR")]
+        counts = []
+        closed = []
+        for rows, key in combos:
+            sel = [x for x in rows if x["area"] == key]
+            counts.append(len(sel))
+            closed.append(sum(1 for x in sel if x["status"] == "CLSD"))
+        tot_found = sum(counts)
+        tot_closed = sum(closed)
+        rates = [(c / tot_found if tot_found else 0.0) for c in closed]
+
+        def stat(rows, pred):
+            sel = [x for x in rows if pred(x)]
+            return len(sel), sum(x["tka"] + x["tki"] for x in sel)
+
+        tr_stats = [
+            stat(train["Induksi"], lambda x: x["side"] == "QMB"),
+            stat(train["Induksi"], lambda x: x["side"] == "Kontraktor"),
+            stat(train["SafetyTalk"], lambda x: x["prod"] == "Konstruksi"),
+            stat(train["SafetyTalk"], lambda x: x["prod"] == "Produksi"),
+            stat(train["Pelatihan"], lambda x: x["side"] == "QMB"),
+            stat(train["Pelatihan"], lambda x: x["side"] == "Kontraktor"),
+            stat(train["Drill"], lambda x: True),
+        ]
+
+        summary_vals = {
+            "E8": counts[0], "F8": closed[0], "G8": rates[0],
+            "E9": counts[1], "F9": closed[1], "G9": rates[1],
+            "E10": counts[2], "F10": closed[2], "G10": rates[2],
+            "E11": counts[3], "F11": closed[3], "G11": rates[3],
+            "E12": tot_found, "F12": tot_closed,
+        }
+        for idx, (sesi, org) in enumerate(tr_stats):
+            summary_vals[f"N{7 + idx}"] = sesi
+            summary_vals[f"O{7 + idx}"] = org
+
+        cell_images = []
+        insp_cols = list("ABCDEFGHIJKLM")
+        train_cols = list("ABCDEFGHIJKLMN")
+
+        def build_insp_rows(rows, photos):
+            data_rows, heights = [], []
+            for n, (r, (pb, pa)) in enumerate(zip(rows, photos), 1):
+                dl = r["deadline"]
+                dl_val = dl.to_pydatetime() if hasattr(dl, "to_pydatetime") else (dl if pd.notna(dl) else None)
+                data_rows.append([
+                    n, r["date"], r["unit"], pb, r["desc"], r["htype"], r["level"],
+                    r["pic"], r["so"], dl_val,
+                    pa, r["status"], r["remark"] or None,
+                ])
+                heights.append(144)
+            return data_rows, heights
+
+        def build_train_rows(rows, photos):
+            data_rows, heights = [], []
+            for n, (r, (pf, pa)) in enumerate(zip(rows, photos), 1):
+                data_rows.append([
+                    r["dept"], n, r["tema"], r["konten"], r["date"], r["jam"],
+                    r["obj"], r["tka"], r["tki"], r["dur"], r["prob"] or None,
+                    pf, pa, r["hse"],
+                ])
+                heights.append(min(409, max(222, 15 * (r["konten"].count("\n") + 2))))
+            return data_rows, heights
+
+        patches = {
+            sheet_paths["Summary"]: _update_summary_xml(zin.read(sheet_paths["Summary"]), summary_vals),
+            "xl/charts/chart1.xml": _update_chart_xml(
+                zin.read("xl/charts/chart1.xml"),
+                [[x[0] for x in tr_stats], [x[1] for x in tr_stats]],
+            ),
+            "xl/charts/chart2.xml": _update_chart_xml(
+                zin.read("xl/charts/chart2.xml"),
+                [counts, closed, rates],
+            ),
+        }
+
+        for sname in ["Induksi", "SafetyTalk", "Pelatihan", "Drill"]:
+            sp = sheet_paths[sname]
+            d_rows, d_hts = build_train_rows(train[sname], p_t[sname])
+            patches[sp] = _replace_sheet_rows(
+                zin.read(sp), 3, 4, train_cols, d_rows, {"L", "M"}, d_hts, cell_images,
+            )
+
+        for sname, rows, photos in [("Inspeksi-Hazard", hazard, p_h), ("Inspeksi-6S", s6, p_6)]:
+            sp = sheet_paths[sname]
+            d_rows, d_hts = build_insp_rows(rows, photos)
+            patches[sp] = _replace_sheet_rows(
+                zin.read(sp), 1, 2, insp_cols, d_rows, {"D", "K"}, d_hts, cell_images,
+            )
+
+        ci_xml, ci_rels_xml = _build_cellimages_xml(cell_images)
+        patches["xl/cellimages.xml"] = ci_xml
+        patches["xl/_rels/cellimages.xml.rels"] = ci_rels_xml
+
+        tmp_path = out_path.with_suffix(".tmp.xlsx")
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename in old_ci_media or item.filename in patches:
+                    continue
+                zout.writestr(item, zin.read(item.filename))
+            for fname, content in patches.items():
+                zout.writestr(fname, content)
+            for idx, (_img_id, data) in enumerate(cell_images, 1):
+                zout.writestr(f"xl/media/cellimg_{idx}.jpeg", data, compress_type=zipfile.ZIP_STORED)
+
+        tmp_path.replace(out_path)
+
+
+def build(start, end, use_cache, outdir, template=TEMPLATE):
     insp_df = fetch_csv(INSPECTION_ID, INSPECTION_GID, "inspeksi", use_cache)
     train_df = fetch_csv(TRAINING_ID, TRAINING_GID, "pelatihan", use_cache)
 
@@ -513,30 +727,34 @@ def build(start, end, use_cache, outdir):
 
     print("Mengunduh foto (1 foto per entri)...")
 
-    def photos_for(rows, a, b):
-        la = fetch_photos([r[a] for r in rows])
-        lb = fetch_photos([r[b] for r in rows])
-        return list(zip(la, lb))
+    all_slots = []
+    for r in hazard:
+        all_slots.extend((r["before"], r["after"]))
+    for r in s6:
+        all_slots.extend((r["before"], r["after"]))
+    for k in train:
+        for r in train[k]:
+            all_slots.extend((r["photo"], r["absen"]))
 
-    p_h = photos_for(hazard, "before", "after")
-    p_6 = photos_for(s6, "before", "after")
-    p_t = {k: photos_for(v, "photo", "absen") for k, v in train.items()}
-    missing = (sum(1 for p in p_h + p_6 for x in p if x is None)
-               + sum(1 for v in p_t.values() for p in v for x in p if x is None))
+    flat_photos = fetch_photos(all_slots)
+    pos = 0
+
+    def take_pairs(n):
+        nonlocal pos
+        pairs = [(flat_photos[pos + 2 * i], flat_photos[pos + 2 * i + 1]) for i in range(n)]
+        pos += 2 * n
+        return pairs
+
+    p_h = take_pairs(len(hazard))
+    p_6 = take_pairs(len(s6))
+    p_t = {k: take_pairs(len(v)) for k, v in train.items()}
+    missing = sum(1 for x in flat_photos if x is None)
     if missing:
         print(f"  [info] {missing} foto tidak tersedia/tidak terunduh (ditandai di laporan)")
 
-    wb = Workbook()
-    keep = []
-    build_summary(wb, hazard, s6, train)
-    for name in ["Induksi", "SafetyTalk", "Pelatihan", "Drill"]:
-        build_training_sheet(wb, name, train[name], p_t[name], keep)
-    build_inspection_sheet(wb, "Inspeksi-Hazard", hazard, p_h, keep)
-    build_inspection_sheet(wb, "Inspeksi-6S", s6, p_6, keep)
-
     outdir.mkdir(parents=True, exist_ok=True)
     out = outdir / report_filename(start, end)
-    wb.save(out)
+    fill_template(template, out, hazard, s6, train, p_h, p_6, p_t)
     print(f"Selesai: {out}")
     return out
 
@@ -551,6 +769,7 @@ def main():
     ap.add_argument("--end", type=parse_date, help="Tanggal akhir YYYY-MM-DD (default: Kamis minggu ini)")
     ap.add_argument("--use-cache", action="store_true", help="Pakai data unduhan sebelumnya")
     ap.add_argument("--outdir", type=Path, default=BASE, help="Folder hasil (default: folder script)")
+    ap.add_argument("--template", type=Path, default=TEMPLATE, help="File Excel template asli")
     a = ap.parse_args()
     d_start, d_end = default_range()
     start, end = a.start or d_start, a.end or d_end
@@ -560,7 +779,7 @@ def main():
         start = end - timedelta(days=6)
     if start > end:
         sys.exit("Tanggal mulai harus <= tanggal akhir")
-    build(start, end, a.use_cache, a.outdir)
+    build(start, end, a.use_cache, a.outdir, a.template)
 
 
 if __name__ == "__main__":
